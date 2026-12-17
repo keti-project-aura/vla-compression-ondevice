@@ -1,0 +1,19 @@
+vla-compression-ondevice
+Copyright 2026 Nota Inc.
+
+This repository contains code derived from the following projects, each under
+the Apache License 2.0. Original copyright headers are kept in each file.
+
+- LeRobot (Hugging Face) - https://github.com/huggingface/lerobot
+  Files under integrations/*/overlay/src/lerobot/, vla_compress/token_pruning/
+  and vla_compress/distill/ are modified files of LeRobot v0.5.2.
+- MolmoAct2 (Allen Institute for AI) - https://huggingface.co/allenai/MolmoAct2-LIBERO
+  integrations/molmoact2/overlay/src/lerobot/policies/molmoact2/hf_model/
+- GR00T N1.7 (NVIDIA) - model weights are NOT included and remain under
+  NVIDIA's own license.
+
+Methods implemented:
+- Grid-Sampler token pruning: Y. Feng et al., "See What Matters: Differentiable
+  Grid Sample Pruning for Generalizable Vision-Language-Action Model", ICML 2026.
+- Drifting objective: Y. Gao et al., "DriftingVLA: Native One-Step
+  Vision-Language-Action Generation via Per-Dimension Temporal Drifting", 2026.

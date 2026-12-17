@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+outputs/
+work/
+data/
+hf_home/
+checkpoints/
+*.safetensors
+*.pt
+*.engine
+*.log
+.DS_Store
