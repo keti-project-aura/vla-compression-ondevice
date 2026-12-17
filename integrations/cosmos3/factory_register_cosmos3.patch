@@ -1,0 +1,79 @@
+diff --git a/src/lerobot/policies/factory.py b/src/lerobot/policies/factory.py
+index 05fda05d..91c581fe 100644
+--- a/src/lerobot/policies/factory.py
++++ b/src/lerobot/policies/factory.py
+@@ -45,6 +45,7 @@ from lerobot.utils.constants import (
+ from lerobot.utils.feature_utils import dataset_to_policy_features
+ 
+ from .act.configuration_act import ACTConfig
++from .cosmos3.configuration_cosmos3 import Cosmos3Config
+ from .diffusion.configuration_diffusion import DiffusionConfig
+ from .eo1.configuration_eo1 import EO1Config
+ from .gaussian_actor.configuration_gaussian_actor import GaussianActorConfig
+@@ -157,6 +158,10 @@ def get_policy_class(name: str) -> type[PreTrainedPolicy]:
+         from .molmoact2.modeling_molmoact2 import MolmoAct2Policy
+ 
+         return MolmoAct2Policy
++    elif name == "cosmos3":
++        from .cosmos3.modeling_cosmos3 import Cosmos3Policy
++
++        return Cosmos3Policy
+     else:
+         try:
+             return _get_policy_cls_from_policy_name(name=name)
+@@ -211,6 +216,8 @@ def make_policy_config(policy_type: str, **kwargs) -> PreTrainedConfig:
+         return EO1Config(**kwargs)
+     elif policy_type == "molmoact2":
+         return MolmoAct2Config(**kwargs)
++    elif policy_type == "cosmos3":
++        return Cosmos3Config(**kwargs)
+     else:
+         try:
+             config_cls = PreTrainedConfig.get_choice_class(policy_type)
+@@ -294,11 +301,14 @@ def make_pre_post_processors(
+             kwargs["preprocessor_overrides"] = preprocessor_overrides
+             kwargs["postprocessor_overrides"] = postprocessor_overrides
+ 
++        # Pin the processor download to the same revision as the policy weights.
++        revision = getattr(policy_cfg, "pretrained_revision", None)
+         preprocessor = PolicyProcessorPipeline.from_pretrained(
+             pretrained_model_name_or_path=pretrained_path,
+             config_filename=kwargs.get(
+                 "preprocessor_config_filename", f"{POLICY_PREPROCESSOR_DEFAULT_NAME}.json"
+             ),
++            revision=revision,
+             overrides=kwargs.get("preprocessor_overrides", {}),
+             to_transition=batch_to_transition,
+             to_output=transition_to_batch,
+@@ -308,6 +318,7 @@ def make_pre_post_processors(
+             config_filename=kwargs.get(
+                 "postprocessor_config_filename", f"{POLICY_POSTPROCESSOR_DEFAULT_NAME}.json"
+             ),
++            revision=revision,
+             overrides=kwargs.get("postprocessor_overrides", {}),
+             to_transition=policy_action_to_transition,
+             to_output=transition_to_policy_action,
+@@ -432,6 +443,14 @@ def make_pre_post_processors(
+             dataset_meta=kwargs.get("dataset_meta"),
+         )
+ 
++    elif isinstance(policy_cfg, Cosmos3Config):
++        from .cosmos3.processor_cosmos3 import make_cosmos3_pre_post_processors
++
++        processors = make_cosmos3_pre_post_processors(
++            config=policy_cfg,
++            dataset_stats=kwargs.get("dataset_stats"),
++        )
++
+     else:
+         try:
+             processors = _make_processors_from_policy_config(
+@@ -541,6 +560,8 @@ def make_policy(
+         # Load a pretrained policy and override the config if needed (for example, if there are inference-time
+         # hyperparameters that we want to vary).
+         kwargs["pretrained_name_or_path"] = cfg.pretrained_path
++        if cfg.pretrained_revision:
++            kwargs["revision"] = cfg.pretrained_revision
+         policy = policy_cls.from_pretrained(**kwargs)
+     elif cfg.pretrained_path and cfg.use_peft:
+         # Load a pretrained PEFT model on top of the policy. The pretrained path points to the folder/repo
