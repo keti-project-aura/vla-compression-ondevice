@@ -7,7 +7,7 @@
 # wandb: project=vla-training, artifact upload disabled + WANDB_IGNORE_GLOBS
 # (scalars only — no checkpoints/videos/large files reach wandb).
 #
-# Usage: [MODE=smoke] [STEPS=...] [BATCH_SIZE=...] scripts/train_molmoact2_libero_drift_ddp2.sh
+# Usage: [MODE=smoke] [STEPS=...] [BATCH_SIZE=...] integrations/molmoact2/scripts/train_molmoact2_libero_drift_ddp2.sh
 # Requires HF_TOKEN and WANDB_API_KEY in the environment (never hardcoded here).
 set -euo pipefail
 

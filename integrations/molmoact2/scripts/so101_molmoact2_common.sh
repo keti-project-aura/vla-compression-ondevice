@@ -77,10 +77,8 @@ if [[ ! -f "$DATASET_ROOT/meta/info.json" ]]; then
   cat >&2 <<EOF
 Merged SO-101 dataset not found at:
   $DATASET_ROOT
-Build it first (categories A-1..A-4, batch ratios $CATEGORY_RATIOS):
-  HF_TOKEN=... "$VENV/bin/python" scripts/prepare_so101_category_dataset.py \\
-      --merged-root "$DATASET_ROOT" --merged-repo-id "$DATASET_REPO_ID" \\
-      --ratios '$CATEGORY_RATIOS'
+Download or build a LeRobot SO-101 dataset at this path first (the internal
+category-merging builder is not included in this repository).
 Or point DATASET_REPO_ID / DATASET_ROOT / CATEGORY_META at another SO-101 dataset.
 EOF
   exit 1
@@ -93,7 +91,7 @@ fi
 if [[ -n "${CATEGORY_META}" ]]; then
   if [[ ! -f "${CATEGORY_META}" ]]; then
     echo "CATEGORY_META set but not found: ${CATEGORY_META}" >&2
-    echo "Build it with scripts/prepare_so101_category_dataset.py, or unset CATEGORY_META." >&2
+    echo "Build a category meta file for your dataset (builder not included), or unset CATEGORY_META." >&2
     exit 1
   fi
   LEROBOT_CATEGORY_RANGES_JSON="$("$VENV/bin/python" -c '
@@ -196,7 +194,7 @@ read_args_into() {
   done
 }
 
-# EXPORT_INIT=1 diverts the run to scripts/export_molmoact2_init_checkpoint.py
+# EXPORT_INIT=1 diverts the run to integrations/molmoact2/scripts/export_molmoact2_init_checkpoint.py
 # with the identical argument list, so the pushed "compression applied, training
 # not started" checkpoint is the step-0 state of this exact recipe rather than a
 # separately hand-written config.
@@ -218,7 +216,7 @@ export_so101_init_checkpoint() {
   notify_slack "[$job_name] init 체크포인트(경량화 적용, 학습 전) 생성 시작 → ${INIT_PUSH_REPO_ID:-local only}"
 
   # CPU export: no GPU needed, and it must not contend with running trainings.
-  if CUDA_VISIBLE_DEVICES="" "$VENV/bin/python" scripts/export_molmoact2_init_checkpoint.py \
+  if CUDA_VISIBLE_DEVICES="" "$VENV/bin/python" integrations/molmoact2/scripts/export_molmoact2_init_checkpoint.py \
       "${common_args[@]}" \
       "${extra_args[@]}" \
       --policy.device=cpu \

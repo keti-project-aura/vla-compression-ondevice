@@ -1,10 +1,10 @@
 # MolmoAct2 Drift + KeyStone — LIBERO 결과 요약
 
-- 브랜치: `feat/molmoact2-drift-keystone` / 설계: `docs/Drift_KeyStone_for_MolmoAct2.md`
-- 학습: `scripts/train_molmoact2_libero_drift_ddp2.sh` — `allenai/MolmoAct2-LIBERO`에서 시작,
+- 코드: `integrations/molmoact2/` (drift 목적함수), `vla_compress/distill/drift_loss.py`
+- 학습: `integrations/molmoact2/scripts/train_molmoact2_libero_drift_ddp2.sh` — `allenai/MolmoAct2-LIBERO`에서 시작,
   drifting loss (G=8, action-dimension grouping, temps {0.02, 0.05, 0.2}, flow time t=0 pin),
   10,000 steps, eff batch 32 (2× B200, bs16), seed 1000, bf16. 소요 3h52m (1.4 s/step).
-- 평가: `scripts/eval_molmoact2_drift_libero.sh` — 4 suites × 10 tasks × 20 ep = **800 ep/모델**,
+- 평가: `eval/libero/eval_molmoact2_drift_libero.sh` — 4 suites × 10 tasks × 20 ep = **800 ep/모델**,
   `num_inference_steps=1`, seed 1000, OSMesa 렌더링 (GridSampler 비교표와 동일 프로토콜).
 
 ## Part 1. LIBERO 성공률 (%)
@@ -28,7 +28,7 @@ GridSampler K=8의 정확도 절벽(92.0) 같은 손실 없이 action expert 적
 
 ## Part 2. Module-wise latency (B200, batch=1, eager, CUDA graph off)
 
-`scripts/bench_module_latency_molmoact2.py`, warmup 3 / iters 20, CUDA events.
+`benchmark/bench_module_latency_molmoact2.py`, warmup 3 / iters 20, CUDA events.
 
 | 구성 | Vision (ms) | LLM (ms) | Action Head (ms) | 기타 (ms) | **TOTAL (ms)** | expert 호출 |
 |---|---|---|---|---|---|---|
@@ -46,13 +46,13 @@ GridSampler K=8의 정확도 절벽(92.0) 같은 손실 없이 action expert 적
 
 ```bash
 # 학습 (GPU 2,3)
-HF_TOKEN=... WANDB_API_KEY=... scripts/train_molmoact2_libero_drift_ddp2.sh
+HF_TOKEN=... WANDB_API_KEY=... integrations/molmoact2/scripts/train_molmoact2_libero_drift_ddp2.sh
 
 # 평가 (1-step / +KeyStone)
-POLICY_PATH=<ckpt>/checkpoints/010000/pretrained_model scripts/eval_molmoact2_drift_libero.sh full
-POLICY_PATH=<...> KEYSTONE_K=8 KEYSTONE_C=4 scripts/eval_molmoact2_drift_libero.sh full
+POLICY_PATH=<ckpt>/checkpoints/010000/pretrained_model eval/libero/eval_molmoact2_drift_libero.sh full
+POLICY_PATH=<...> KEYSTONE_K=8 KEYSTONE_C=4 eval/libero/eval_molmoact2_drift_libero.sh full
 
 # 모듈별 latency
-python scripts/bench_module_latency_molmoact2.py --base-path allenai/MolmoAct2-LIBERO-LeRobot \
+python benchmark/bench_module_latency_molmoact2.py --base-path allenai/MolmoAct2-LIBERO-LeRobot \
   --drift-path <ckpt> --keystone-k 8
 ```

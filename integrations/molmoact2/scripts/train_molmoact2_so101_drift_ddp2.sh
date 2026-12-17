@@ -3,12 +3,12 @@
 # action expert's multi-step flow-matching objective with the one-step drifting
 # loss, so inference integrates the velocity field ONCE instead of 8-10 times.
 #
-# SO-101 port of scripts/train_molmoact2_libero_drift_ddp2.sh (branch
+# SO-101 port of integrations/molmoact2/scripts/train_molmoact2_libero_drift_ddp2.sh (branch
 # feat/molmoact2-drift-keystone). The compression side is unchanged (drifting
 # loss, G=8, action-dimension grouping); what changes is the embodiment: starts
 # from lerobot/MolmoAct2-SO100_101-LeRobot instead of allenai/MolmoAct2-LIBERO,
 # and trains on the merged SO-101 corpus with balanced category sampling (see
-# scripts/so101_molmoact2_common.sh).
+# integrations/molmoact2/scripts/so101_molmoact2_common.sh).
 #
 # Compression notes:
 #   * use_drifting_loss=true replaces the flow-matching MSE. `num_flow_timesteps`
@@ -18,15 +18,15 @@
 #     which is baked into the saved config here.
 #   * KeyStone is inference-only and adds no parameters, so it is not a training
 #     flag. Enable it at eval with --policy.test_time_samples=8
-#     --policy.test_time_clusters=4 (see scripts/eval_molmoact2_drift_libero.sh).
+#     --policy.test_time_clusters=4 (see eval/libero/eval_molmoact2_drift_libero.sh).
 #   * No new parameters: the drift-init checkpoint has exactly the
 #     MolmoAct2-SO100_101 weights.
 #
 # Usage:
-#   HF_TOKEN=... WANDB_API_KEY=... scripts/train_molmoact2_so101_drift_ddp2.sh
-#   MODE=smoke HF_TOKEN=... scripts/train_molmoact2_so101_drift_ddp2.sh
-#   DATASET_REPO_ID=... DATASET_ROOT=... CATEGORY_META= scripts/train_molmoact2_so101_drift_ddp2.sh
-# See scripts/so101_molmoact2_common.sh for the full list of overrides.
+#   HF_TOKEN=... WANDB_API_KEY=... integrations/molmoact2/scripts/train_molmoact2_so101_drift_ddp2.sh
+#   MODE=smoke HF_TOKEN=... integrations/molmoact2/scripts/train_molmoact2_so101_drift_ddp2.sh
+#   DATASET_REPO_ID=... DATASET_ROOT=... CATEGORY_META= integrations/molmoact2/scripts/train_molmoact2_so101_drift_ddp2.sh
+# See integrations/molmoact2/scripts/so101_molmoact2_common.sh for the full list of overrides.
 
 set -euo pipefail
 

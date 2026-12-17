@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# [Stage 2] task-FT for a ViT-pruned MolmoAct2 student (see scripts/vit_prune_molmoact2/TRAINING.md).
-# Full recipe: prune+warm-start -> embed-KD (scripts/vit_prune_molmoact2/kd_train_vit.py)
+# [Stage 2] task-FT for a ViT-pruned MolmoAct2 student (see vla_compress/vit_prune/TRAINING.md).
+# Full recipe: prune+warm-start -> embed-KD (vla_compress/vit_prune/kd_train_vit.py)
 #   -> assemble (build_vit_snr.py / build_vit_width.py) -> THIS script -> eval.
 # CHECKPOINT_PATH must point to the ASSEMBLED pruned student (HF-format dir or hub repo,
 # e.g. <hf_user>/MolmoAct2-LIBERO-ViT10L before FT, or a local student_snr10kd dir).

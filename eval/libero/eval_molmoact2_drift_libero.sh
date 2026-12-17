@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # LIBERO evaluation for a Drift-trained MolmoAct2 checkpoint (one-step decode).
 #
-# Same protocol as scripts/eval_molmoact2_libero.sh (which it wraps conceptually)
+# Same protocol as eval/libero/eval_molmoact2_libero.sh (which it wraps conceptually)
 # but defaults to num_inference_steps=1 and exposes the KeyStone test-time
 # selector. Comparison-table protocol: N_EPISODES=20 over the 4 suites
 # (10 tasks each) = 800 episodes per model.
 #
 # Usage:
 #   POLICY_PATH=/path/to/checkpoints/010000/pretrained_model \
-#     scripts/eval_molmoact2_drift_libero.sh [full|smoke]
+#     eval/libero/eval_molmoact2_drift_libero.sh [full|smoke]
 # KeyStone on: KEYSTONE_K=8 (adds --policy.test_time_samples=8, C=4, and
 # disables the CUDA-graph path, which the K>1 branch bypasses anyway).
 set -euo pipefail

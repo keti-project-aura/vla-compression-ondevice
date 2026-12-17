@@ -33,10 +33,10 @@
 #     --policy.test_time_clusters=4.
 #
 # Usage:
-#   HF_TOKEN=... WANDB_API_KEY=... scripts/train_molmoact2_so101_drift_grid_sampler.sh
-#   MODE=smoke HF_TOKEN=... scripts/train_molmoact2_so101_drift_grid_sampler.sh
-#   GRID_NUM_TOKENS=32 HF_TOKEN=... scripts/train_molmoact2_so101_drift_grid_sampler.sh
-# See scripts/so101_molmoact2_common.sh for the full list of overrides.
+#   HF_TOKEN=... WANDB_API_KEY=... integrations/molmoact2/scripts/train_molmoact2_so101_drift_grid_sampler.sh
+#   MODE=smoke HF_TOKEN=... integrations/molmoact2/scripts/train_molmoact2_so101_drift_grid_sampler.sh
+#   GRID_NUM_TOKENS=32 HF_TOKEN=... integrations/molmoact2/scripts/train_molmoact2_so101_drift_grid_sampler.sh
+# See integrations/molmoact2/scripts/so101_molmoact2_common.sh for the full list of overrides.
 
 set -euo pipefail
 
