@@ -418,7 +418,8 @@ class MolmoAct2Config(PretrainedConfig):
         add_control_tokens: bool = True,
         norm_stats_filename: str = "norm_stats.json",
         use_grid_token_sampler: bool = False,
-        grid_token_sampler_num_tokens: int = 16,
+        grid_token_sampler_num_tokens: int | list[int] = 16,
+        vtp_type: str = "original",
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -506,7 +507,13 @@ class MolmoAct2Config(PretrainedConfig):
         self.add_control_tokens = add_control_tokens
         self.norm_stats_filename = norm_stats_filename
         self.use_grid_token_sampler = bool(use_grid_token_sampler)
-        self.grid_token_sampler_num_tokens = int(grid_token_sampler_num_tokens)
+        # int (uniform) or list[int] (per camera, 0 = that camera is not pruned).
+        self.vtp_type = str(vtp_type)
+        self.grid_token_sampler_num_tokens = (
+            [int(v) for v in grid_token_sampler_num_tokens]
+            if isinstance(grid_token_sampler_num_tokens, (list, tuple))
+            else int(grid_token_sampler_num_tokens)
+        )
 
     @staticmethod
     def _validate_release_action_config(

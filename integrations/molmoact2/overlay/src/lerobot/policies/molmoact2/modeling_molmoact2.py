@@ -36,6 +36,8 @@ from lerobot.utils.import_utils import _scipy_available, _transformers_available
 
 from ..rtc.modeling_rtc import RTCProcessor
 from .configuration_molmoact2 import MolmoAct2Config, _hf_token, _resolve_checkpoint_location
+from .drifting_util import drift_loss_grouped
+from .keystone_util import cluster_medoid_select
 
 if TYPE_CHECKING or _transformers_available:
     from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
@@ -195,7 +197,14 @@ class MolmoAct2Policy(PreTrainedPolicy):
             token=_hf_token(),
         )
         hf_config.use_grid_token_sampler = bool(self.config.use_grid_token_sampler)
-        hf_config.grid_token_sampler_num_tokens = int(self.config.grid_token_sampler_num_tokens)
+        hf_config.vtp_type = str(self.config.vtp_type)
+        # Pass the per-camera budgets resolved from image_keys (an int config becomes one
+        # entry per camera), so the model builds one sampler per camera in that order.
+        hf_config.grid_token_sampler_num_tokens = (
+            self.config.grid_token_sampler_budgets
+            if self.config.use_grid_token_sampler
+            else self.config.grid_token_sampler_num_tokens
+        )
         self.model = MolmoAct2ForConditionalGeneration.from_pretrained(
             checkpoint_location,
             config=hf_config,
@@ -209,10 +218,16 @@ class MolmoAct2Policy(PreTrainedPolicy):
         # from the checkpoint (they stay randomly initialized until fine-tuning).
         allowed_missing_prefixes = ()
         if self.config.use_grid_token_sampler:
-            allowed_missing_prefixes = ("model.vision_backbone.grid_token_sampler.",)
+            # Both the legacy single-sampler name and the per-camera ModuleDict.
+            allowed_missing_prefixes = (
+                "model.vision_backbone.grid_token_sampler.",
+                "model.vision_backbone.grid_token_samplers.",
+            )
         _strict_load_safetensors_weights(
             self.model, checkpoint_location, allowed_missing_prefixes=allowed_missing_prefixes
         )
+        if self.config.use_grid_token_sampler:
+            self._assert_grid_token_sampler_initialized()
         hf_max_action_dim = int(getattr(self.model.config, "max_action_dim", -1))
         if hf_max_action_dim != int(self.config.expected_max_action_dim):
             raise ValueError(
@@ -251,6 +266,9 @@ class MolmoAct2Policy(PreTrainedPolicy):
     def reset(self) -> None:
         self._action_queue = deque(maxlen=self.config.n_action_steps)
         self._rollout_action_generator = None
+        # Diagnostics from the latest KeyStone candidate selection (K > 1 only);
+        # written by _generate_actions_from_inputs_keystone, read offline.
+        self._last_keystone_info = None
 
     def _set_inference_cuda_graph_enabled(self, enabled: bool) -> None:
         if not hasattr(self, "model"):
@@ -417,6 +435,34 @@ class MolmoAct2Policy(PreTrainedPolicy):
         base_model = getattr(self.model, "base_model", None)
         wrapped_model = getattr(base_model, "model", None) if base_model is not None else None
         return wrapped_model if wrapped_model is not None else self.model
+
+    def _assert_grid_token_sampler_initialized(self) -> None:
+        """Fail loudly if the Grid Sampler came out of `from_pretrained` uninitialized.
+
+        The sampler has no pretrained weights, so `from_pretrained(low_cpu_mem_usage=True)`
+        leaves it to `_init_weights`. That hook covered nn.Linear but not nn.Conv2d, so the
+        conv-scored sampler shipped as raw `torch.empty` memory -- |w| up to 1e34 with
+        scattered NaN/Inf -- in four published init checkpoints. The values are garbage but
+        finite often enough that nothing downstream complains until training diverges, so
+        the check is explicit rather than trusted to the library.
+        """
+        backbone = self.model.model.vision_backbone
+        samplers = getattr(backbone, "grid_token_samplers", None)
+        if samplers is None:
+            return
+        bad = []
+        for name, param in samplers.named_parameters():
+            if not torch.isfinite(param).all():
+                n_nan = int(torch.isnan(param).sum())
+                n_inf = int(torch.isinf(param).sum())
+                bad.append(f"{name} (NaN {n_nan}, Inf {n_inf})")
+        if bad:
+            raise RuntimeError(
+                "Grid Sampler parameters are not finite after loading: "
+                f"{bad[:6]}. They carry no pretrained weights, so this means "
+                "_init_weights did not cover their module type and they were left as "
+                "uninitialized memory."
+            )
 
     def _backbone(self):
         return self._hf_model().model
@@ -760,17 +806,24 @@ class MolmoAct2Policy(PreTrainedPolicy):
             return time_conditioning(timesteps)
         return action_expert.time_embed(timesteps)
 
-    def _compute_flow_matching_loss_joint_per_layer(
+    def _joint_action_expert_forward(
         self,
         *,
         batch: dict[str, Tensor],
         model_inputs: dict[str, Tensor],
-        timesteps: Tensor | None = None,
-        noise: Tensor | None = None,
-        reduction: str = "mean",
+        xt_flat: Tensor,
+        timesteps_flat: Tensor,
+        num_expansion: int,
     ) -> tuple[Tensor, Tensor]:
-        if reduction not in {"mean", "none"}:
-            raise ValueError(f"Unsupported reduction={reduction!r}. Expected 'mean' or 'none'.")
+        """Per-layer joint backbone + action-expert pass shared by the flow-matching
+        and drifting losses.
+
+        xt_flat: [B * num_expansion, chunk, dim] expert inputs; timesteps_flat:
+        [B * num_expansion] flow times. The backbone runs at batch B and each
+        layer's projected KV context is expanded to B * num_expansion for the
+        expert cross-attention. Returns (pred_velocity [B, num_expansion, chunk,
+        dim], final backbone hidden states [B, seq, hidden]).
+        """
         backbone = self._backbone()
         transformer = getattr(backbone, "transformer", None)
         action_expert = backbone._require_action_expert()
@@ -781,17 +834,10 @@ class MolmoAct2Policy(PreTrainedPolicy):
                 "MolmoAct2 joint flow training requires one action expert block per text transformer layer."
             )
 
-        actions, timesteps, xt, target_velocity = self._prepare_flow_matching_tensors(
-            actions=batch[ACTION],
-            action_dim_is_pad=batch.get("action_dim_is_pad"),
-            timesteps=timesteps,
-            noise=noise,
-        )
-        num_flow_timesteps = max(1, int(self.config.num_flow_timesteps))
-        batch_size = int(actions.shape[0])
-        device = actions.device
-        xt_flat = xt.reshape(batch_size * num_flow_timesteps, actions.shape[1], actions.shape[2])
-        timesteps_flat = timesteps.reshape(batch_size * num_flow_timesteps)
+        num_flow_timesteps = int(num_expansion)  # legacy name reused by the shared body below
+        batch_size = int(xt_flat.shape[0]) // num_flow_timesteps
+        device = xt_flat.device
+        actions = xt_flat  # alias for the shared body: only its [*, chunk, dim] shape/dtype are read
 
         hidden_states, causal_mask_mapping, position_ids, cache_position = (
             self._prepare_joint_training_backbone_inputs(model_inputs)
@@ -933,6 +979,38 @@ class MolmoAct2Policy(PreTrainedPolicy):
         pred_velocity = pred_velocity.reshape(
             batch_size, num_flow_timesteps, actions.shape[1], actions.shape[2]
         )
+        return pred_velocity, hidden_states
+
+    def _compute_flow_matching_loss_joint_per_layer(
+        self,
+        *,
+        batch: dict[str, Tensor],
+        model_inputs: dict[str, Tensor],
+        timesteps: Tensor | None = None,
+        noise: Tensor | None = None,
+        reduction: str = "mean",
+    ) -> tuple[Tensor, Tensor]:
+        if reduction not in {"mean", "none"}:
+            raise ValueError(f"Unsupported reduction={reduction!r}. Expected 'mean' or 'none'.")
+
+        actions, timesteps, xt, target_velocity = self._prepare_flow_matching_tensors(
+            actions=batch[ACTION],
+            action_dim_is_pad=batch.get("action_dim_is_pad"),
+            timesteps=timesteps,
+            noise=noise,
+        )
+        num_flow_timesteps = max(1, int(self.config.num_flow_timesteps))
+        batch_size = int(actions.shape[0])
+        xt_flat = xt.reshape(batch_size * num_flow_timesteps, actions.shape[1], actions.shape[2])
+        timesteps_flat = timesteps.reshape(batch_size * num_flow_timesteps)
+
+        pred_velocity, hidden_states = self._joint_action_expert_forward(
+            batch=batch,
+            model_inputs=model_inputs,
+            xt_flat=xt_flat,
+            timesteps_flat=timesteps_flat,
+            num_expansion=num_flow_timesteps,
+        )
 
         loss = F.mse_loss(pred_velocity, target_velocity, reduction="none")
         loss = self._apply_action_chunk_padding_mask(loss, batch.get("action_horizon_is_pad"))
@@ -942,6 +1020,187 @@ class MolmoAct2Policy(PreTrainedPolicy):
         if reduction == "mean":
             loss = loss.mean()
         return loss, hidden_states
+
+    def _compute_drifting_loss_joint_per_layer(
+        self,
+        *,
+        batch: dict[str, Tensor],
+        model_inputs: dict[str, Tensor],
+        noise: Tensor | None = None,
+        reduction: str = "mean",
+    ) -> tuple[Tensor, Tensor, dict[str, float]]:
+        """Drifting (one-step generator) loss for the continuous action expert.
+
+        Replaces the flow-matching MSE: G = drifting_gen_per_label samples per
+        observation are generated with ONE expanded expert pass at pinned flow
+        time t = 0 (the pure-noise end of MolmoAct2's schedule), so each sample
+        is g = noise + v(noise, 0) — exactly the single Euler step the deployed
+        decode runs with num_inference_steps=1; the trained objective and the
+        deployed generator are the same function. The samples are regressed onto
+        their frozen drifted targets (attraction to the demo action, repulsion
+        from sibling samples; see drifting_util). Default grouping is per action
+        dimension (docs/Drift_KeyStone_for_MolmoAct2.md): each valid action dim
+        owns its own distance ruler over its length-T trajectory across the G
+        samples; padded dims/timesteps contribute exactly zero loss and grad.
+
+        Returns (loss, hidden_states, info): hidden_states feed the discrete CE
+        path when action_mode='both'; info holds detached diagnostic scalars
+        (drift scale, per-temperature force energy, centroid MSE as an action
+        quality proxy, sample variance as the mode-collapse detector).
+        """
+        if reduction not in {"mean", "none"}:
+            raise ValueError(f"Unsupported reduction={reduction!r}. Expected 'mean' or 'none'.")
+        backbone = self._backbone()
+        action_expert = backbone._require_action_expert()
+        action_dtype = next(action_expert.parameters()).dtype
+
+        actions = batch[ACTION].to(dtype=action_dtype)
+        action_dim_is_pad = batch.get("action_dim_is_pad")
+        if self.config.mask_action_dim_padding:
+            actions = self._mask_action_dim_tensor(actions, action_dim_is_pad)
+        batch_size, chunk_len, action_dim = (int(s) for s in actions.shape)
+        device = actions.device
+        g_samples = int(self.config.drifting_gen_per_label)
+        temps = tuple(self.config.drifting_temperatures)
+
+        expected_noise_shape = (batch_size, g_samples, chunk_len, action_dim)
+        if noise is None:
+            noise = torch.randn(*expected_noise_shape, device=device, dtype=action_dtype)
+        else:
+            noise = noise.to(device=device, dtype=action_dtype)
+            if tuple(noise.shape) != expected_noise_shape:
+                raise ValueError(
+                    f"drift noise must have shape {expected_noise_shape}, got {tuple(noise.shape)}."
+                )
+        if self.config.mask_action_dim_padding:
+            noise = self._mask_action_dim_tensor(noise, action_dim_is_pad)
+
+        # Generate each sample by chaining `drifting_generator_steps` Euler steps on
+        # the SAME schedule _decode_continuous_actions uses (t = idx/K, dt = 1/K), so
+        # the trained generator and the deployed one are the same function. K = 1
+        # reduces to `gen = noise + v(noise, 0)`, the published one-step Drift.
+        # x is never detached between steps: the gradient reaches every call, which is
+        # what makes this one K-step generator rather than K independent one-step ones.
+        generator_steps = max(1, int(self.config.drifting_generator_steps))
+        step_size = 1.0 / generator_steps
+        gen = noise
+        hidden_states = None
+        for step_idx in range(generator_steps):
+            timesteps_flat = torch.full(
+                (batch_size * g_samples,),
+                step_idx / generator_steps,
+                device=device,
+                dtype=action_dtype,
+            )
+            xt_flat = gen.reshape(batch_size * g_samples, chunk_len, action_dim)
+            pred_velocity, step_hidden = self._joint_action_expert_forward(
+                batch=batch,
+                model_inputs=model_inputs,
+                xt_flat=xt_flat,
+                timesteps_flat=timesteps_flat,
+                num_expansion=g_samples,
+            )
+            if hidden_states is None:
+                # The discrete CE path is independent of the flow step, and the
+                # backbone sees identical inputs on every call; take the first so
+                # K = 1 stays byte-identical to the pre-existing behaviour.
+                hidden_states = step_hidden
+            gen = gen + step_size * pred_velocity  # [B, G, chunk, dim] (carries grad)
+            if self.config.mask_action_dim_padding:
+                gen = self._mask_action_dim_tensor(gen, action_dim_is_pad)
+
+        if batch.get("action_horizon_is_pad") is not None:
+            valid_steps = ~batch["action_horizon_is_pad"].to(device=device, dtype=torch.bool)
+        else:
+            valid_steps = torch.ones(batch_size, chunk_len, dtype=torch.bool, device=device)
+        valid_dims = None
+        if action_dim_is_pad is not None and self.config.mask_action_dim_padding:
+            dims = action_dim_is_pad.to(device=device, dtype=torch.bool)
+            if dims.ndim == 2 and int(dims.shape[0]) == batch_size:
+                valid_dims = ~dims  # [B, dim]
+
+        step_mask = valid_steps.to(dtype=gen.dtype)
+        if self.config.drifting_perdim_loss:
+            # Groups = action dims: [dim, B, G, chunk]; each dim's time-series is
+            # matched across the G samples. Padded timesteps are zero-masked in
+            # BOTH gen and demo so they cancel in every pairwise distance; padded
+            # dims are excluded from statistics/loss via valid_g.
+            gen_g = (gen * step_mask[:, None, :, None]).permute(3, 0, 1, 2)
+            demo_g = (actions * step_mask[:, :, None]).permute(2, 0, 1).unsqueeze(2)
+            valid_g = valid_steps.any(dim=1).unsqueeze(0).expand(action_dim, batch_size)
+            if valid_dims is not None:
+                valid_g = valid_g & valid_dims.transpose(0, 1)
+        elif self.config.drifting_per_timestep_loss:
+            # Groups = chunk timesteps: [chunk, B, G, dim], one ruler per timestep.
+            # Padded dims are zero in both gen and demo (masked above) and cancel.
+            gen_g = gen.permute(2, 0, 1, 3)
+            demo_g = actions.transpose(0, 1).unsqueeze(2)
+            valid_g = valid_steps.transpose(0, 1)
+        else:
+            # One group over the flattened chunk: [1, B, G, chunk * dim].
+            gen_g = (gen * step_mask[:, None, :, None]).flatten(2).unsqueeze(0)
+            demo_g = (actions * step_mask[:, :, None]).flatten(1)[None, :, None, :]
+            valid_g = valid_steps.any(dim=1).unsqueeze(0)
+
+        per_unit, drift_info = drift_loss_grouped(gen_g, demo_g, valid_g, temps)  # [n_groups, B]
+
+        valid_units = valid_g.to(per_unit.dtype)
+        mean_loss = per_unit.sum() / valid_units.sum().clamp(min=1.0)
+        per_sample = per_unit.sum(dim=0) / valid_units.sum(dim=0).clamp(min=1.0)
+
+        # Temporal smoothness on the generated chunk. Penalises the second difference along
+        # the chunk axis, so a sample is pushed toward constant velocity rather than toward
+        # any particular value -- it cannot fight the drift field's placement of the
+        # trajectory, only its roughness. Applied to every sibling (each one is a candidate
+        # the deployed generator could draw), and masked so a padded step never contributes:
+        # the difference at t touches steps t, t+1, t+2, so all three must be valid.
+        smooth_metric = 0.0
+        w_smooth = float(getattr(self.config, "drifting_smoothness_weight", 0.0) or 0.0)
+        if chunk_len >= 3:
+            d2 = gen[:, :, 2:, :] - 2.0 * gen[:, :, 1:-1, :] + gen[:, :, :-2, :]
+            m = (step_mask[:, 2:] * step_mask[:, 1:-1] * step_mask[:, :-2])[:, None, :, None]
+            if valid_dims is not None:
+                m = m * valid_dims.to(gen.dtype)[:, None, None, :]
+            m = m.expand_as(d2)
+            sq = d2.square() * m
+            denom_s = m.sum().clamp(min=1.0)
+            smooth = sq.sum() / denom_s
+            # Measured always so a stock (weight=0) run still reports its roughness -- that
+            # is the number the weight has to move -- but only added to the loss when asked.
+            smooth_metric = float(smooth.detach().float())
+            if w_smooth != 0.0:
+                mean_loss = mean_loss + w_smooth * smooth
+                per_b = sq.sum(dim=(1, 2, 3)) / m.sum(dim=(1, 2, 3)).clamp(min=1.0)
+                per_sample = per_sample + w_smooth * per_b
+
+        # Dashboards. Group statistics average uniformly over non-empty groups;
+        # centroid MSE is the action-quality proxy and sample variance the
+        # collapse detector. All scalars cross the device boundary in ONE sync.
+        with torch.no_grad():
+            used = valid_g.any(dim=1).to(per_unit.dtype)
+            n_used = used.sum().clamp(min=1.0)
+            names = ["scale"] + [f"loss_{r}" for r in temps]
+            scalars = [(drift_info[k] * used).sum() / n_used for k in names]
+
+            unit_mask = step_mask.unsqueeze(-1)
+            if valid_dims is not None:
+                unit_mask = unit_mask * valid_dims.unsqueeze(1).to(gen.dtype)
+            denom = unit_mask.sum().clamp(min=1.0)
+            centroid_sq = (gen.mean(dim=1) - actions).square()
+            sample_var = gen.var(dim=1, unbiased=False)
+            scalars += [
+                (centroid_sq * unit_mask).sum() / denom,
+                (sample_var * unit_mask).sum() / denom,
+            ]
+            names += ["centroid_mse", "sample_variance"]
+            info = dict(zip(names, torch.stack([s.float() for s in scalars]).tolist(), strict=True))
+            info["generator_steps"] = float(generator_steps)
+            # Reported whether or not the penalty is enabled, so the roughness of a stock
+            # drift run is visible too -- it is the number the weight has to move.
+            info["smoothness"] = smooth_metric
+
+        loss = per_sample if reduction == "none" else mean_loss
+        return loss, hidden_states, info
 
     def _discrete_token_weights(self, valid_positions: Tensor) -> Tensor | None:
         mode = self.config.discrete_loss_token_weighting
@@ -1381,6 +1640,139 @@ class MolmoAct2Policy(PreTrainedPolicy):
 
         return trajectory
 
+    def _generate_actions_from_inputs_keystone(
+        self,
+        *,
+        model_inputs: dict[str, Tensor],
+        action_dim_is_pad: Tensor | None,
+        num_steps: int | None,
+        generator: torch.Generator | None,
+    ) -> Tensor:
+        """K-candidate generation + KeyStone cluster-medoid selection (arXiv:2605.08638).
+
+        Runs the heavy VLM prefix ONCE, expands each layer's KV context to batch
+        B*K via repeat_interleave (candidate k of obs b sits at row b*K + k),
+        integrates K batched Euler chains (num_steps steps; 1 for a drift-trained
+        expert), and executes the medoid of the dominant candidate cluster
+        (keystone_util.cluster_medoid_select, unimodality-guarded). Bypasses the
+        CUDA-graph inference path — candidate count changes the expert batch
+        shape. Per-call diagnostics land on `self._last_keystone_info`.
+        """
+        backbone = self._backbone()
+        action_expert = self._action_expert()
+        outputs = backbone(
+            **model_inputs,
+            use_cache=True,
+            output_attentions=False,
+            output_hidden_states=False,
+        )
+        encoder_kv_states = backbone._extract_kv_states(outputs.past_key_values)
+        encoder_attention_mask = self._encoder_attention_mask_for_action_expert(
+            input_ids=model_inputs.get("input_ids"),
+            attention_mask=model_inputs.get("attention_mask"),
+        )
+        depth_gate, depth_mask = backbone._depth_gate_from_condition(
+            input_ids=model_inputs.get("input_ids"),
+            encoder_attention_mask=encoder_attention_mask,
+            layer_kv_states=encoder_kv_states,
+        )
+        encoder_kv_states = backbone._apply_depth_gate_to_layer_kv_states(
+            encoder_kv_states,
+            depth_mask,
+            depth_gate,
+        )
+
+        steps = int(num_steps or backbone.config.flow_matching_num_steps)
+        if steps <= 0:
+            raise ValueError(f"num_steps must be >= 1, got {steps}.")
+        num_candidates = int(self.config.test_time_samples)
+        source_tensor = encoder_kv_states[0][0]
+        batch_size = int(source_tensor.shape[0])
+        device = source_tensor.device
+
+        expanded_kv_states = [
+            (
+                key.repeat_interleave(num_candidates, dim=0),
+                value.repeat_interleave(num_candidates, dim=0),
+            )
+            for key, value in encoder_kv_states
+        ]
+        expanded_attention_mask = (
+            encoder_attention_mask.repeat_interleave(num_candidates, dim=0)
+            if encoder_attention_mask is not None
+            else None
+        )
+        expanded_dim_is_pad = (
+            action_dim_is_pad.repeat_interleave(num_candidates, dim=0)
+            if action_dim_is_pad is not None
+            else None
+        )
+
+        trajectory = torch.randn(
+            batch_size * num_candidates,
+            self._generation_action_horizon(),
+            int(backbone.config.max_action_dim),
+            device=device,
+            dtype=torch.float32,
+            generator=generator,
+        )
+        mask_enabled = self.config.mask_action_dim_padding
+        if mask_enabled:
+            trajectory = self._mask_action_dim_tensor(trajectory, expanded_dim_is_pad)
+
+        action_context = action_expert.prepare_context(
+            encoder_kv_states=expanded_kv_states,
+            encoder_attention_mask=expanded_attention_mask,
+            state_embeddings=None,
+            batch_size=batch_size * num_candidates,
+            seq_len=trajectory.shape[1],
+            device=device,
+            dtype=trajectory.dtype,
+        )
+        flow_timesteps = [
+            torch.full(
+                (batch_size * num_candidates,), idx / steps, device=device, dtype=trajectory.dtype
+            )
+            for idx in range(steps)
+        ]
+        modulation_cache = action_expert.get_or_prepare_modulation_cache(
+            flow_timesteps,
+            cache_key=(steps, batch_size * num_candidates, device, trajectory.dtype),
+        )
+
+        dt = 1.0 / steps
+        for idx in range(steps):
+            modulation = modulation_cache[idx]
+            velocity = action_expert.forward_with_context(
+                trajectory,
+                modulation.conditioning,
+                context=action_context,
+                modulation=modulation,
+            )
+            if mask_enabled:
+                velocity = self._mask_action_dim_tensor(velocity, expanded_dim_is_pad)
+            trajectory = trajectory + dt * velocity
+            if mask_enabled:
+                trajectory = self._mask_action_dim_tensor(trajectory, expanded_dim_is_pad)
+
+        candidates = trajectory.view(
+            batch_size, num_candidates, trajectory.shape[1], trajectory.shape[2]
+        )
+        # Padded action dims are already zero-masked above when
+        # mask_action_dim_padding is on; otherwise zero them for the vote only so
+        # untrained padding columns never influence the candidate distances.
+        vote_candidates = candidates
+        if not mask_enabled and action_dim_is_pad is not None:
+            vote_candidates = self._mask_action_dim_tensor(candidates, action_dim_is_pad)
+        indices, info = cluster_medoid_select(
+            vote_candidates.flatten(2),
+            num_clusters=self.config.test_time_clusters,
+            unimodal_tau=self.config.test_time_unimodal_tau,
+        )
+        self._last_keystone_info = info
+        batch_idx = torch.arange(batch_size, device=device)
+        return candidates[batch_idx, indices]
+
     def forward(
         self,
         batch: dict[str, Tensor],
@@ -1411,20 +1803,37 @@ class MolmoAct2Policy(PreTrainedPolicy):
                 metrics["discrete_z_loss"] = discrete_z_loss.detach().float().mean().item()
 
         elif self.config.action_mode == "continuous":
-            flow_loss, _ = self._compute_flow_matching_loss_joint_per_layer(
-                batch=batch,
-                model_inputs=model_inputs,
-                reduction=reduction,
-            )
+            if self.config.use_drifting_loss:
+                flow_loss, _, drift_info = self._compute_drifting_loss_joint_per_layer(
+                    batch=batch,
+                    model_inputs=model_inputs,
+                    reduction=reduction,
+                )
+                metrics.update({f"drift_{k}": v for k, v in drift_info.items()})
+                metrics["action_drift_loss"] = flow_loss.detach().float().mean().item()
+            else:
+                flow_loss, _ = self._compute_flow_matching_loss_joint_per_layer(
+                    batch=batch,
+                    model_inputs=model_inputs,
+                    reduction=reduction,
+                )
+                metrics["action_flow_loss"] = flow_loss.detach().float().mean().item()
             losses.append(flow_loss)
-            metrics["action_flow_loss"] = flow_loss.detach().float().mean().item()
 
         else:
-            flow_loss, hidden_states = self._compute_flow_matching_loss_joint_per_layer(
-                batch=batch,
-                model_inputs=model_inputs,
-                reduction=reduction,
-            )
+            if self.config.use_drifting_loss:
+                flow_loss, hidden_states, drift_info = self._compute_drifting_loss_joint_per_layer(
+                    batch=batch,
+                    model_inputs=model_inputs,
+                    reduction=reduction,
+                )
+                metrics.update({f"drift_{k}": v for k, v in drift_info.items()})
+            else:
+                flow_loss, hidden_states = self._compute_flow_matching_loss_joint_per_layer(
+                    batch=batch,
+                    model_inputs=model_inputs,
+                    reduction=reduction,
+                )
             outputs = types.SimpleNamespace(last_hidden_state=hidden_states)
             discrete_ce_loss, discrete_z_loss = self._discrete_loss_from_backbone_outputs(
                 batch, outputs, reduction=reduction
@@ -1486,6 +1895,13 @@ class MolmoAct2Policy(PreTrainedPolicy):
                     inference_delay=kwargs.get("inference_delay"),
                     prev_chunk_left_over=kwargs.get("prev_chunk_left_over"),
                     execution_horizon=kwargs.get("execution_horizon"),
+                )
+            elif int(getattr(self.config, "test_time_samples", 1)) > 1:
+                actions = self._generate_actions_from_inputs_keystone(
+                    model_inputs=model_inputs,
+                    action_dim_is_pad=batch.get("action_dim_is_pad"),
+                    num_steps=num_steps,
+                    generator=generator,
                 )
             else:
                 actions = self._backbone().generate_actions_from_inputs(

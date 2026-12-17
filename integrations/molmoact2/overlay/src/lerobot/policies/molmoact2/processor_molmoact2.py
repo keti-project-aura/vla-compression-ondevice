@@ -54,7 +54,11 @@ from lerobot.utils.constants import (
 )
 from lerobot.utils.import_utils import _scipy_available, _transformers_available, require_package
 
-from .configuration_molmoact2 import MolmoAct2Config, infer_molmoact2_max_sequence_length
+from .configuration_molmoact2 import (
+    MOLMOACT2_IMAGE_TOKENS_PER_IMAGE,
+    MolmoAct2Config,
+    infer_molmoact2_max_sequence_length,
+)
 
 if TYPE_CHECKING or _transformers_available:
     from transformers import Qwen2Tokenizer
@@ -193,6 +197,7 @@ def _strip_processor_config(config: dict[str, Any], *metadata_keys: str) -> dict
 def _load_local_molmoact2_processor(
     checkpoint_location: str,
     grid_token_sampler_num_tokens: int | None = None,
+    image_pooling_size: tuple[int, int] | list[int] | None = None,
 ) -> Any:
     if (
         Qwen2Tokenizer is None
@@ -216,6 +221,12 @@ def _load_local_molmoact2_processor(
         dict(processor_config.get("video_processor") or {}),
         "video_processor_type",
     )
+    if image_pooling_size is not None:
+        # The checkpoint ships pooling_size [2, 2]; overriding it changes how many tokens each
+        # image contributes (ceil(27/p)^2 for a 378px image at patch 14, so 196 at 2x2 and 81
+        # at 3x3). Only the image processor is touched -- the video processor has its own
+        # pooling_size default of [3, 3] and no video path is used here.
+        image_config["pooling_size"] = list(image_pooling_size)
     image_processor = MolmoAct2ImageProcessor(**image_config)
     video_processor = MolmoAct2VideoProcessor(**video_config)
     tokenizer = Qwen2Tokenizer.from_pretrained(
@@ -685,6 +696,7 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
     env_action_dim: int | None = None
     use_grid_token_sampler: bool = False
     grid_token_sampler_num_tokens: int = 16
+    image_pooling_size: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
         require_package("transformers", extra="molmoact2")
@@ -697,8 +709,9 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
         self.processor = _load_local_molmoact2_processor(
             checkpoint_location,
             grid_token_sampler_num_tokens=(
-                int(self.grid_token_sampler_num_tokens) if self.use_grid_token_sampler else None
+                self.grid_token_sampler_num_tokens if self.use_grid_token_sampler else None
             ),
+            image_pooling_size=self.image_pooling_size,
         )
         self.action_processor = None
         if self.action_mode in {"discrete", "both"}:
@@ -734,6 +747,11 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
             "env_action_dim": self.env_action_dim,
             "use_grid_token_sampler": self.use_grid_token_sampler,
             "grid_token_sampler_num_tokens": self.grid_token_sampler_num_tokens,
+            # Must round-trip: without it a reloaded checkpoint silently returns to the
+            # processor's 2x2 default and every image contributes 196 tokens again.
+            "image_pooling_size": (
+                list(self.image_pooling_size) if self.image_pooling_size is not None else None
+            ),
         }
 
     def _resolve_max_sequence_length(
@@ -753,10 +771,28 @@ class MolmoAct2PackInputsProcessorStep(ProcessorStep):
             action_dim=action_dim,
             action_horizon=action_horizon,
             include_discrete_action=include_discrete_action,
-            image_tokens_per_image=(
-                int(self.grid_token_sampler_num_tokens) if self.use_grid_token_sampler else None
-            ),
+            # Sum the per-camera budgets: `grid_token_sampler_num_tokens` may be a list
+            # (one entry per camera, 0 = that camera is not pruned), so there is no
+            # single per-image count to pass.
+            image_tokens_total=self._total_image_tokens(num_images),
         )
+
+    def _total_image_tokens(self, num_images: int) -> int | None:
+        """Image tokens the observation contributes, or None to use the default."""
+        if not self.use_grid_token_sampler:
+            return None
+        raw = self.grid_token_sampler_num_tokens
+        full = MOLMOACT2_IMAGE_TOKENS_PER_IMAGE
+        if isinstance(raw, (list, tuple)):
+            budgets = [full if int(b) <= 0 else int(b) for b in raw]
+        else:
+            budgets = [full if int(raw) <= 0 else int(raw)]
+        if not budgets:
+            return None
+        total = 0
+        for cam in range(int(num_images)):
+            total += budgets[cam] if cam < len(budgets) else budgets[-1]
+        return total
 
     def _batch_size(self, observation: dict[str, Any], action: Tensor | None) -> int:
         if action is not None:
@@ -1001,6 +1037,157 @@ class MolmoAct2ClampActionProcessorStep(ProcessorStep):
         return features
 
 
+@ProcessorStepRegistry.register(name="molmoact2_state_frame_transform")
+@dataclass
+class MolmoAct2StateFrameTransformStep(ProcessorStep):
+    """Convert robot state from arm frame to model frame before normalization.
+
+    Required for zero-shot deployment of MolmoAct2-SO100_101 on SO-100/101
+    arms calibrated with LeRobot >= 0.5.0 (v3.0 convention). The checkpoint
+    was trained on data using a different joint convention (sign flip on
+    shoulder_lift, 90 deg offset on shoulder_lift and elbow_flex).
+
+    No-op when joint_signs and joint_offsets are None (default), so this
+    step has no effect on fine-tuned models or other embodiments.
+
+    state_model = signs * arm_state + offsets
+
+    Ported from huggingface/lerobot main.
+    """
+
+    joint_signs: list[float] | None = None
+    joint_offsets: list[float] | None = None
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        if self.joint_signs is None or self.joint_offsets is None:
+            return transition
+        observation = transition.get(TransitionKey.OBSERVATION)
+        if not isinstance(observation, dict) or OBS_STATE not in observation:
+            return transition
+        transition = transition.copy()
+        observation = observation.copy()
+        state = torch.as_tensor(observation[OBS_STATE], dtype=torch.float32).clone()
+        n = len(self.joint_signs)
+        signs = torch.tensor(self.joint_signs, dtype=torch.float32, device=state.device)
+        offsets = torch.tensor(self.joint_offsets, dtype=torch.float32, device=state.device)
+        state[..., :n] = signs * state[..., :n] + offsets
+        observation[OBS_STATE] = state
+        transition[TransitionKey.OBSERVATION] = observation
+        return transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+    def get_config(self) -> dict[str, Any]:
+        return {"joint_signs": self.joint_signs, "joint_offsets": self.joint_offsets}
+
+
+@ProcessorStepRegistry.register(name="molmoact2_action_frame_transform")
+@dataclass
+class MolmoAct2ActionFrameTransformStep(ProcessorStep):
+    """Convert model action from model frame back to arm frame after unnormalization.
+
+    Inverse of MolmoAct2StateFrameTransformStep. Required for zero-shot
+    MolmoAct2-SO100_101 on SO-100/101 arms. No-op when both fields are None.
+
+    action_arm = signs * (model_action - offsets)
+
+    Ported from huggingface/lerobot main.
+    """
+
+    joint_signs: list[float] | None = None
+    joint_offsets: list[float] | None = None
+
+    def __call__(self, transition: EnvTransition) -> EnvTransition:
+        if self.joint_signs is None or self.joint_offsets is None:
+            return transition
+        action = transition.get(TransitionKey.ACTION)
+        if action is None:
+            return transition
+        transition = transition.copy()
+        action = torch.as_tensor(action, dtype=torch.float32).clone()
+        n = len(self.joint_signs)
+        signs = torch.tensor(self.joint_signs, dtype=torch.float32, device=action.device)
+        offsets = torch.tensor(self.joint_offsets, dtype=torch.float32, device=action.device)
+        action[..., :n] = signs * (action[..., :n] - offsets)
+        transition[TransitionKey.ACTION] = action
+        return transition
+
+    def transform_features(
+        self, features: dict[PipelineFeatureType, dict[str, PolicyFeature]]
+    ) -> dict[PipelineFeatureType, dict[str, PolicyFeature]]:
+        return features
+
+    def get_config(self) -> dict[str, Any]:
+        return {"joint_signs": self.joint_signs, "joint_offsets": self.joint_offsets}
+
+
+def remap_molmoact2_processor_overrides(
+    config: MolmoAct2Config,
+    preprocessor_overrides: dict[str, Any],
+    postprocessor_overrides: dict[str, Any],
+) -> None:
+    """Rewrite generic processor overrides onto MolmoAct2's step names, in place.
+
+    Callers that load pre/post-processors from a pretrained policy (rather than
+    building them from scratch) pass overrides keyed by the *generic* step names
+    `normalizer_processor` / `unnormalizer_processor`. MolmoAct2 uses its own
+    masked variants instead, and `PolicyProcessorPipeline.from_pretrained`
+    rejects overrides whose keys match no step, so the generic keys have to be
+    renamed here.
+
+    On top of the rename this refreshes the steps whose config is derived from
+    the policy config rather than from the dataset: `molmoact2_pack_inputs`
+    (prompt/token layout, action mode, chunk size, and the Grid Sampler token
+    budget) and the state/action frame transforms. Without that a checkpoint
+    saved with different values -- e.g. `use_grid_token_sampler=False` -- would
+    keep emitting the old number of image placeholder tokens while the model
+    produces the new one.
+    """
+    if "normalizer_processor" in preprocessor_overrides:
+        preprocessor_overrides["molmoact2_masked_normalizer"] = preprocessor_overrides.pop(
+            "normalizer_processor"
+        )
+    if "unnormalizer_processor" in postprocessor_overrides:
+        postprocessor_overrides["molmoact2_masked_unnormalizer"] = postprocessor_overrides.pop(
+            "unnormalizer_processor"
+        )
+
+    action_feature = config.output_features.get(ACTION)
+    env_action_dim = int(action_feature.shape[0]) if action_feature is not None else None
+    preprocessor_overrides["molmoact2_pack_inputs"] = {
+        "checkpoint_path": config.checkpoint_path,
+        "checkpoint_revision": config.checkpoint_revision,
+        "checkpoint_force_download": config.checkpoint_force_download,
+        "action_mode": config.action_mode,
+        "discrete_action_tokenizer": config.discrete_action_tokenizer,
+        "image_keys": list(config.image_keys),
+        "setup_type": config.setup_type,
+        "control_mode": config.control_mode,
+        "normalize_language": config.normalize_language,
+        "add_setup_tokens": config.add_setup_tokens,
+        "add_control_tokens": config.add_control_tokens,
+        "num_state_tokens": config.num_state_tokens,
+        "max_sequence_length": config.max_sequence_length,
+        "chunk_size": config.chunk_size,
+        "max_action_dim": config.expected_max_action_dim,
+        "env_action_dim": env_action_dim,
+        "use_grid_token_sampler": config.use_grid_token_sampler,
+        "grid_token_sampler_num_tokens": config.grid_token_sampler_num_tokens,
+        "image_pooling_size": config.image_pooling_size,
+    }
+    preprocessor_overrides["molmoact2_state_frame_transform"] = {
+        "joint_signs": config.joint_signs,
+        "joint_offsets": config.joint_offsets,
+    }
+    postprocessor_overrides["molmoact2_action_frame_transform"] = {
+        "joint_signs": config.joint_signs,
+        "joint_offsets": config.joint_offsets,
+    }
+
+
 def make_molmoact2_pre_post_processors(
     config: MolmoAct2Config,
     dataset_stats: dict[str, dict[str, torch.Tensor]] | None = None,
@@ -1047,6 +1234,10 @@ def make_molmoact2_pre_post_processors(
     input_steps: list[ProcessorStep] = [
         RenameObservationsProcessorStep(rename_map={}),
         AddBatchDimensionProcessorStep(),
+        MolmoAct2StateFrameTransformStep(
+            joint_signs=config.joint_signs,
+            joint_offsets=config.joint_offsets,
+        ),
         MolmoAct2MaskedNormalizerProcessorStep(
             features={**config.input_features, **config.output_features},
             norm_map=config.normalization_mapping,
@@ -1073,6 +1264,7 @@ def make_molmoact2_pre_post_processors(
             env_action_dim=env_action_dim,
             use_grid_token_sampler=config.use_grid_token_sampler,
             grid_token_sampler_num_tokens=config.grid_token_sampler_num_tokens,
+            image_pooling_size=config.image_pooling_size,
         ),
         DeviceProcessorStep(device=config.device),
     ]
@@ -1083,6 +1275,10 @@ def make_molmoact2_pre_post_processors(
             features=config.output_features,
             norm_map=config.normalization_mapping,
             stats=masked_dataset_stats,
+        ),
+        MolmoAct2ActionFrameTransformStep(
+            joint_signs=config.joint_signs,
+            joint_offsets=config.joint_offsets,
         ),
         DeviceProcessorStep(device="cpu"),
     ]

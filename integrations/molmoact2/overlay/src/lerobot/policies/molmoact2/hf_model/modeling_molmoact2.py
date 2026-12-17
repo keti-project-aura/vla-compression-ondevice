@@ -1700,6 +1700,7 @@ class MolmoAct2VisionBackbone(nn.Module):
         adapter_config: MolmoAct2AdapterConfig,
         use_grid_token_sampler: bool = False,
         grid_token_sampler_num_tokens: int = 16,
+        vtp_type: str = "original",
     ):
         super().__init__()
         self.vit_config = vit_config
@@ -1747,13 +1748,33 @@ class MolmoAct2VisionBackbone(nn.Module):
         # feature grid down to `grid_token_sampler_num_tokens` tokens before they are
         # scattered into the language sequence. The processor must emit the same number
         # of image placeholder tokens (see MolmoAct2Processor.grid_token_sampler_num_tokens).
+        # One sampler per camera, keyed by the camera's index in `image_keys`. A camera
+        # whose budget is 0 gets no entry and keeps its full pooled grid, so asymmetric
+        # setups ("prune the overhead view, leave the wrist view alone") are expressible.
+        # A plain int is expanded to every camera, which is the uniform case.
         self.grid_token_sampler = None
+        self.grid_token_samplers = None
+        self.grid_token_budgets = None
         if use_grid_token_sampler:
-            self.grid_token_sampler = ActiveTokenSampler(
-                vision_dim=adapter_config.text_hidden_size,
-                num_tokens=grid_token_sampler_num_tokens,
-                embed_coords=True,
+            raw = grid_token_sampler_num_tokens
+            budgets = list(raw) if isinstance(raw, (list, tuple)) else [int(raw)]
+            self.grid_token_budgets = [int(b) for b in budgets]
+            self.grid_token_samplers = nn.ModuleDict(
+                {
+                    str(i): ActiveTokenSampler(
+                        vision_dim=adapter_config.text_hidden_size,
+                        num_tokens=int(b),
+                        embed_coords=True,
+                        vtp_type=vtp_type,
+                    )
+                    for i, b in enumerate(self.grid_token_budgets)
+                    if int(b) > 0
+                }
             )
+            if len(self.grid_token_budgets) == 1 and self.grid_token_budgets[0] > 0:
+                # Uniform case: keep the historical attribute name so checkpoints
+                # trained before per-camera budgets still load.
+                self.grid_token_sampler = self.grid_token_samplers["0"]
 
     def encode_image(self, images: torch.Tensor) -> torch.Tensor:
         """
@@ -1850,7 +1871,7 @@ class MolmoAct2VisionBackbone(nn.Module):
 
         # MLP layer to map the feature.
         pooled_features = self.image_projector(pooled_features)
-        if self.grid_token_sampler is not None:
+        if self.grid_token_samplers is not None:
             return self._apply_grid_token_sampler(pooled_features, valid_token, num_image)
         return pooled_features.view(-1, pooled_features.shape[-1])[valid_token.flatten()]
 
@@ -1880,11 +1901,36 @@ class MolmoAct2VisionBackbone(nn.Module):
             raise NotImplementedError(
                 f"Grid token sampler requires a square per-image pooled grid, got {per_image} tokens."
             )
-        feature_map = (
-            pooled_features.reshape(batch_size * num_image, side, side, dim).permute(0, 3, 1, 2).contiguous()
-        )
-        sampled = self.grid_token_sampler(feature_map)
-        return sampled.reshape(-1, dim)
+        # [B, num_image, side, side, dim] -> per-camera views. Index i of the flattened
+        # (B * num_image) axis is example i // num_image, camera i % num_image.
+        grid = pooled_features.reshape(batch_size, num_image, side, side, dim)
+
+        budgets = self.grid_token_budgets or []
+        per_camera: list[torch.Tensor] = []
+        for cam in range(num_image):
+            budget = int(budgets[cam]) if cam < len(budgets) else int(budgets[-1]) if budgets else 0
+            cam_grid = grid[:, cam]  # [B, side, side, dim]
+            # nn.ModuleDict has no .get(); membership test then index.
+            key = str(cam)
+            sampler = (
+                self.grid_token_samplers[key]
+                if self.grid_token_samplers is not None and key in self.grid_token_samplers
+                else None
+            )
+            if sampler is None or budget <= 0:
+                # No pruning for this camera: keep the full pooled grid in row-major
+                # order, which is the order the unpruned path emits.
+                per_camera.append(cam_grid.reshape(batch_size, per_image, dim))
+            else:
+                feature_map = cam_grid.permute(0, 3, 1, 2).contiguous()  # [B, dim, side, side]
+                per_camera.append(sampler(feature_map))  # [B, budget, dim]
+
+        # Concatenate along the token axis in camera order, then flatten example-major.
+        # This must match the order the processor emits image placeholders in
+        # (MolmoAct2Processor.get_image_tokens is called once per camera, in the same
+        # order), otherwise the scatter into the language sequence is silently
+        # misaligned -- no error, just a broken model.
+        return torch.cat(per_camera, dim=1).reshape(-1, dim)
 
 
 # Copied from transformers.models.llama.modeling_llama.rotate_half
@@ -2453,6 +2499,15 @@ class MolmoAct2PreTrainedModel(PreTrainedModel):
             module.weight.data.normal_(mean=0.0, std=std)
             if module.bias is not None:
                 module.bias.data.zero_()
+        elif isinstance(module, nn.Conv2d):
+            # The Grid Sampler's score head is the only Conv2d here and it has no
+            # pretrained weights. Without this branch it fell through uninitialized:
+            # `from_pretrained(low_cpu_mem_usage=True)` materializes only the keys the
+            # checkpoint carries and leaves the rest as raw `torch.empty` memory, so the
+            # exported samplers held garbage (|w| up to 1e34) with scattered NaN/Inf.
+            module.weight.data.normal_(mean=0.0, std=std)
+            if module.bias is not None:
+                module.bias.data.zero_()
         elif isinstance(module, MolmoAct2Embedding):
             module.embedding.data.normal_(mean=0.0, std=std)
             module.new_embedding.data.normal_(mean=0.0, std=std)
@@ -2702,7 +2757,9 @@ class MolmoAct2Model(MolmoAct2PreTrainedModel):
                 config.vit_config,
                 config.adapter_config,
                 use_grid_token_sampler=bool(getattr(config, "use_grid_token_sampler", False)),
-                grid_token_sampler_num_tokens=int(getattr(config, "grid_token_sampler_num_tokens", 16)),
+                # int or list[int] (per camera); do not coerce -- a list must survive.
+                grid_token_sampler_num_tokens=getattr(config, "grid_token_sampler_num_tokens", 16),
+                vtp_type=str(getattr(config, "vtp_type", "original")),
             )
         llm_kv_dim = config.text_config.num_key_value_heads * config.text_config.head_dim
         if config.add_action_expert:

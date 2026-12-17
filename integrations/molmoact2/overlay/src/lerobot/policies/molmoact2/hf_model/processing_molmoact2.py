@@ -108,7 +108,7 @@ class MolmoAct2Processor(ProcessorMixin):
         use_single_crop_start_token: bool | None = True,
         video_use_col_tokens: bool | None = False,
         use_frame_special_tokens: bool | None = True,
-        grid_token_sampler_num_tokens: int | None = None,
+        grid_token_sampler_num_tokens: int | list[int] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(
@@ -130,9 +130,29 @@ class MolmoAct2Processor(ProcessorMixin):
         self.video_placeholder_token = VIDEO_PROMPT
         self.image_token_ids = [tokenizer.convert_tokens_to_ids(token) for token in IMAGE_TOKENS]
 
-    def get_image_tokens(self, image_grid: np.ndarray):
+    def grid_token_budget_for(self, image_index: int) -> int | None:
+        """Placeholder count for the image at `image_index`, or None when not pruning.
+
+        A list config gives each camera in `image_keys` order its own budget, so the
+        overhead and wrist views can be pruned by different amounts. A value of 0 means
+        that camera keeps its full pooled grid, so it takes the normal (unpruned) token
+        layout below rather than a sampled one.
+        """
+        raw = self.grid_token_sampler_num_tokens
+        if raw is None:
+            return None
+        if isinstance(raw, (list, tuple)):
+            if not raw:
+                return None
+            budget = int(raw[image_index]) if image_index < len(raw) else int(raw[-1])
+        else:
+            budget = int(raw)
+        return None if budget <= 0 else budget
+
+    def get_image_tokens(self, image_grid: np.ndarray, image_index: int = 0):
         resized_h, resized_w, height, width = image_grid
-        if self.grid_token_sampler_num_tokens is not None:
+        budget = self.grid_token_budget_for(image_index)
+        if budget is not None:
             if int(height) != 0 and int(width) != 0:
                 raise NotImplementedError(
                     "Grid token sampler only supports single-crop (low-res only) images; "
@@ -140,7 +160,7 @@ class MolmoAct2Processor(ProcessorMixin):
                 )
             joint = [
                 [IM_START_TOKEN],
-                np.full(int(self.grid_token_sampler_num_tokens), IMAGE_PATCH_TOKEN),
+                np.full(budget, IMAGE_PATCH_TOKEN),
                 [IM_END_TOKEN],
             ]
             return np.concatenate(joint)
@@ -367,8 +387,10 @@ class MolmoAct2Processor(ProcessorMixin):
             for i in range(len(text)):
                 num_images = text[i].count(self.image_placeholder_token)
                 image_grids_i = image_grids[index : index + num_images]
-                for image_grid in image_grids_i:
-                    image_tokens = self.get_image_tokens(image_grid)
+                for image_index, image_grid in enumerate(image_grids_i):
+                    # image_index is the camera position within this example, which is
+                    # what selects the per-camera budget.
+                    image_tokens = self.get_image_tokens(image_grid, image_index)
                     image_string = "".join(image_tokens)
                     text[i] = text[i].replace(self.image_placeholder_token, image_string, 1)
                 index += num_images
