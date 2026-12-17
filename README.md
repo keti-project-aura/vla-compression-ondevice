@@ -8,7 +8,7 @@
 | 생성 헤드 (flow-matching action head) | 디노이징 스텝 수 | drift 손실 기반 1-step 생성 |
 
 두 기법 모두 백본(비전 인코더·LLM) 구조를 바꾸지 않고, 원본 체크포인트에서 10k steps 미세조정으로 적용합니다.
-대상 모델은 MolmoAct2와 GR00T N1.7입니다.
+대상 모델은 MolmoAct2, GR00T N1.7, Cosmos3-Edge입니다.
 
 IITP 「(세부2) 온디바이스AI 사물 간 협력 행동(인지, 판단, 대응) 핵심기술 개발」(RS-2025-02263031)
 과제의 ㈜노타 수행 결과물입니다.
@@ -26,7 +26,10 @@ integrations/
   molmoact2/scripts/              LIBERO·SO-101 학습 스크립트
   gr00t_n17/overlay/              GR00T N1.7 정책(drift 목적함수, 비전 토큰 수 설정)
   gr00t_n17/scripts/              GR00T N1.7 경량화 학습 스크립트
+  cosmos3/overlay/                Cosmos3-Edge 정책(4-step + CFG 생성 헤드 → drift 1-step)
+  cosmos3/scripts/                Cosmos3 drift 학습 스크립트, factory 등록 패치
 eval/libero/                      LIBERO 4개 suite 평가
+eval/so101/                       SO-101 open-loop 평가(Cosmos3)
 benchmark/                        구간별 지연시간 측정
 docs/                             MolmoAct2 drift LIBERO 결과
 ```
@@ -78,6 +81,17 @@ MODEL_PATH=<gr00t_n1_7_checkpoint> DATASET_REPO_ID=<lerobot_dataset> VARIANT=bot
 
 GR00T N1.7의 비전 토큰 수는 카메라당 (입력 크기/32)²이므로 `image_target_size_override`로 조정합니다.
 
+### Cosmos3-Edge 1-step drift
+
+```bash
+git apply /path/to/vla-compression-ondevice/integrations/cosmos3/factory_register_cosmos3.patch   # LeRobot 체크아웃에서
+MODEL_PATH=<4-step+CFG checkpoint> DATASET_REPO_ID=<so101_dataset> \
+  bash integrations/cosmos3/scripts/train_cosmos3_drift.sh
+python eval/so101/eval_cosmos3_openloop_so101.py --policy-path <checkpoint> --dataset-repo <so101_dataset> --output eval.json
+```
+
+기본 생성 헤드(4-step + CFG 3.0)로 학습한 체크포인트에서 시작해, drift 손실로 1-step 생성기를 학습합니다.
+
 ### 지연시간 측정
 
 ```bash
@@ -123,6 +137,15 @@ python benchmark/bench_module_latency_molmoact2.py \
 
 Thor 수치는 Nota 런타임(TensorRT 엔진·커스텀 커널)으로 측정했습니다. 이 런타임은 저장소에 포함하지 않으므로,
 공개 코드로 측정한 값은 위 표와 다릅니다.
+
+### Cosmos3-Edge, SO-101 open-loop (held-out 에피소드)
+
+| 구성 | 스텝 | 행동 MAE | 지연시간 (32-action chunk) |
+|---|---|---|---|
+| 원본 (CFG 3.0) | 4 | 26.96 | 0.62 s |
+| drift 1-step | 1 | 5.45 | 0.25~0.36 s |
+
+B200 4장, 100k steps, 학습률 1e-5 고정.
 
 ## 포함하지 않은 것
 
