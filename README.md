@@ -58,7 +58,7 @@ POLICY_PATH=<checkpoint>/pretrained_model bash eval/libero/eval_molmoact2_libero
 
 `allenai/MolmoAct2-LIBERO`에서 시작해 10k steps, batch 32로 미세조정합니다. 이미지당 비전 토큰은 196 → K개입니다.
 
-### MolmoAct2 1-step drift (LIBERO)
+### MolmoAct2 1-step drift
 
 ```bash
 bash integrations/molmoact2/scripts/train_molmoact2_libero_drift_ddp2.sh
@@ -126,7 +126,7 @@ python benchmark/bench_module_latency_molmoact2.py \
 | drift 1-step | 64 | 1 | 94.6 |
 | 두 기법 동시 적용 | 16 | 1 | 94.0 |
 
-### GR00T N1.7, Jetson AGX Thor 판단 1회 지연시간 (batch 1, 3회 중앙값)
+### GR00T N1.7, Jetson AGX Thor 판단 1회 지연시간
 
 | 구성 | 지연시간(ms) |
 |---|---|
@@ -138,7 +138,7 @@ python benchmark/bench_module_latency_molmoact2.py \
 Thor 수치는 Nota 런타임(TensorRT 엔진·커스텀 커널)으로 측정했습니다. 이 런타임은 저장소에 포함하지 않으므로,
 공개 코드로 측정한 값은 위 표와 다릅니다.
 
-### Cosmos3-Edge, SO-101 open-loop (held-out 에피소드)
+### Cosmos3-Edge, SO-101 open-loop
 
 | 구성 | 스텝 | 행동 MAE | 지연시간 (32-action chunk) |
 |---|---|---|---|
@@ -146,12 +146,6 @@ Thor 수치는 Nota 런타임(TensorRT 엔진·커스텀 커널)으로 측정했
 | drift 1-step | 1 | 5.45 | 0.25~0.36 s |
 
 B200 4장, 100k steps, 학습률 1e-5 고정.
-
-## 포함하지 않은 것
-
-- Nota 런타임(TensorRT 엔진, 커스텀 커널, Qualcomm QNN 번들)
-- 학습한 체크포인트
-- 내부 SO-101 데이터셋과 데이터셋 병합 도구
 
 ## 라이선스
 
